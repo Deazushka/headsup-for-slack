@@ -17,6 +17,7 @@ Usage:
 import argparse
 import json
 import os
+import hashlib
 import plistlib
 import secrets
 import socket
@@ -30,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 DB_PATH = Path.home() / "Library/Group Containers/group.com.apple.usernoted/db2/db"
 CONFIG_PATH = Path.home() / ".config/headsup-relay/config.json"
@@ -73,6 +74,8 @@ MAC_EPOCH = 978307200  # 2001-01-01 in Unix seconds
 BUFFER_SIZE = 50
 POLL_SECONDS = 0.5
 MAX_WAIT_SECONDS = 25
+# A record counts as new only if macOS delivered it within this window.
+RECENT_SECONDS = 120
 
 
 def load_key() -> str:
@@ -197,23 +200,55 @@ def parse_record(blob):
     }
 
 
-def fetch_new(conn, after_rec_id: int, names=None):
-    """New notification records of every app, oldest first."""
-    names = names or APP_NAMES
-    rows = conn.execute(
-        "SELECT r.rec_id, r.data, a.identifier FROM record r JOIN app a ON a.app_id = r.app_id "
-        "WHERE r.rec_id > ? ORDER BY r.rec_id",
-        (after_rec_id,),
-    ).fetchall()
-    items = []
-    last = after_rec_id
-    for rec_id, blob, identifier in rows:
-        last = max(last, int(rec_id))
-        parsed = parse_record(blob)
-        if parsed and (parsed["title"] or parsed["body"]):
-            app = (identifier or "").lower()
-            items.append({**parsed, "app": app, "appName": names.name(app)})
-    return items, last
+class RecordTracker:
+    """Finds newly delivered notification records.
+
+    usernoted's `rec_id` is a plain INTEGER PRIMARY KEY, so SQLite hands the id
+    of a deleted newest record to the next one. Apps such as Telegram and Slack
+    delete notifications once you read them, so "rec_id > last seen" silently
+    skips their next notification. Records are therefore identified by their
+    unique `uuid`, and only those delivered within RECENT_SECONDS count as new
+    (older records never resurface, whatever is deleted around them).
+    """
+
+    def __init__(self, names=None, recent=RECENT_SECONDS, clock=time.time):
+        self.names = names or APP_NAMES
+        self.recent = recent
+        self.clock = clock
+        self.seen = {}  # record key -> delivery time (unix seconds)
+        self.primed = False
+
+    def poll(self, conn):
+        now = self.clock()
+        since_mac = now - MAC_EPOCH - self.recent
+        rows = conn.execute(
+            "SELECT r.uuid, r.data, a.identifier, r.delivered_date FROM record r "
+            "JOIN app a ON a.app_id = r.app_id "
+            "WHERE r.delivered_date IS NULL OR r.delivered_date >= ? "
+            "ORDER BY r.delivered_date, r.rec_id",
+            (since_mac,),
+        ).fetchall()
+        new = []
+        for uuid, blob, identifier, delivered in rows:
+            key = bytes(uuid) if uuid is not None else hashlib.sha256(bytes(blob or b"")).digest()
+            if key in self.seen:
+                continue
+            parsed = parse_record(blob)
+            if isinstance(delivered, (int, float)):
+                when = float(delivered) + MAC_EPOCH
+            else:
+                when = parsed["time"] / 1000 if parsed else now
+            self.seen[key] = when
+            # Records present when the relay starts are history, not news.
+            if not self.primed or when < now - self.recent:
+                continue
+            if parsed and (parsed["title"] or parsed["body"]):
+                app = (identifier or "").lower()
+                new.append({**parsed, "app": app, "appName": self.names.name(app)})
+        self.primed = True
+        horizon = now - 2 * self.recent
+        self.seen = {key: when for key, when in self.seen.items() if when >= horizon}
+        return new
 
 
 def list_apps(conn, names=None):
@@ -268,18 +303,15 @@ class Feed:
             self.source_status, self.source_error = status, error
 
 
-def watch_database(feed: Feed, verbose: bool):
+def watch_database(feed: Feed, verbose: bool, tracker=None, stop=None):
+    tracker = tracker or RecordTracker()
     conn = None
-    cursor = None
-    while True:
+    while stop is None or not stop.is_set():
         try:
             if conn is None:
                 conn = connect_db()
-                if cursor is None:
-                    cursor = max_rec_id(conn)  # only notifications from now on
                 feed.set_status("ok")
-            items, cursor = fetch_new(conn, cursor)
-            for item in items:
+            for item in tracker.poll(conn):
                 entry = feed.add(item)
                 if verbose:
                     lag = time.time() - entry["time"] / 1000
@@ -290,7 +322,13 @@ def watch_database(feed: Feed, verbose: bool):
             if "authorization denied" in message or "unable to open" in message:
                 message = msg("no_access")
             feed.set_status("error", message)
-        time.sleep(POLL_SECONDS)
+        except Exception as error:  # never let the watcher thread die silently
+            conn = None
+            feed.set_status("error", f"{type(error).__name__}: {error}")
+        if stop is not None:
+            stop.wait(POLL_SECONDS)
+        else:
+            time.sleep(POLL_SECONDS)
 
 
 # --- HTTP API --------------------------------------------------------------------
@@ -319,11 +357,17 @@ def make_handler(feed: Feed, key: str):
                 self.send_json(403, {"ok": False, "error": "bad_key"})
                 return
             if url.path == "/api/notifications":
+                # Parse independently: a bad `wait` must not reset the cursor
+                # (that would replay the whole buffer to the client).
                 try:
-                    after = int(query.get("after", ["0"])[0])
-                    wait = min(max(float(query.get("wait", ["0"])[0]), 0.0), MAX_WAIT_SECONDS)
+                    after = max(int(query.get("after", ["0"])[0]), 0)
                 except ValueError:
-                    after, wait = 0, 0.0
+                    after = 0
+                try:
+                    wait = float(query.get("wait", ["0"])[0])
+                except ValueError:
+                    wait = 0.0
+                wait = min(max(wait, 0.0), MAX_WAIT_SECONDS) if wait == wait else 0.0  # NaN -> 0
                 # A client holding a cursor from a previous relay run must
                 # resync now instead of waiting on ids that may never come.
                 client_instance = query.get("instance", [""])[0]
@@ -392,7 +436,15 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="check database access and exit")
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--version", action="version", version=f"HeadsUp relay {__version__}")
+    # For tests and diagnostics: read another database / keep the key elsewhere.
+    parser.add_argument("--db", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--config", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    global DB_PATH, CONFIG_PATH, LEGACY_CONFIG_PATH
+    if args.db:
+        DB_PATH = args.db
+    if args.config:
+        CONFIG_PATH = LEGACY_CONFIG_PATH = args.config
     if args.check:
         return check()
 

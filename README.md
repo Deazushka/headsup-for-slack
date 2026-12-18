@@ -77,6 +77,15 @@ node --test tests/plugin/                              # plugin tests
 PHONE_SDK=/path/to/plugin-open-platform/PhoneSDK scripts/build.sh   # build dist/
 ```
 
+End-to-end tests (fake notification database → real relay → plugin in
+Browser Studio, driven by headless Google Chrome). They cover muting and
+re-enabling apps, reused database ids, stale records, plugin reloads, relay
+restarts and outages, and wrong keys:
+
+```sh
+node tests/e2e/e2e.mjs --relay relay/relay.py --phone-sdk /path/to/plugin-open-platform/PhoneSDK --plugin plugin --mode slack
+```
+
 Preview the plugin in Browser Studio:
 
 ```sh

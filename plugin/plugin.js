@@ -294,10 +294,11 @@ async function pollSlackApi(signal) {
 async function pollMac(signal) {
   const { address, key } = state.mac;
   const startedAt = Date.now();
+  const quick = !poller.confirmed;
   // Long poll: the relay answers as soon as a notification arrives (≤ 25 s).
   const data = await macCall(address, key, '/api/notifications', {
     after: state.macCursor?.id ?? 0,
-    wait: 25,
+    wait: quick ? 0 : 25,
     instance: state.macCursor?.instance ?? '',
   }, { signal, timeoutMs: 35000 });
   const { items, cursor, reset } = applyRelayResponse(data, state.macCursor);
@@ -313,12 +314,15 @@ async function pollMac(signal) {
   // Re-poll at once after a long poll; fall back to the interval for an old
   // relay without long polling (or one answering instantly) to avoid a busy loop.
   const longPolled = data.longPoll === true && (notes.length > 0 || Date.now() - startedAt >= 1000);
-  return { notes, again: reset || longPolled, warning };
+  return { notes, again: reset || longPolled || (quick && data.longPoll === true), warning };
 }
 
 // --- Polling ---------------------------------------------------------------------
 
-const poller = { timer: null, controller: null, running: false, failures: 0 };
+// `confirmed` is false until the relay answered once since (re)connecting, a
+// reload, resume or error: that first request does not wait, so the badge and
+// errors update at once instead of after a 25 s long poll.
+const poller = { timer: null, controller: null, running: false, failures: 0, confirmed: false };
 
 function schedule(delayMs) {
   clearTimeout(poller.timer);
@@ -328,6 +332,7 @@ function schedule(delayMs) {
 }
 
 function stopPolling() {
+  poller.confirmed = false;
   clearTimeout(poller.timer);
   poller.timer = null;
   poller.controller?.abort();
@@ -348,6 +353,7 @@ async function poll() {
       ? await pollMac(controller.signal)
       : await pollSlackApi(controller.signal);
     if (generation !== state.generation) return; // reconnected meanwhile; see finally
+    poller.confirmed = true;
     deliver(notes);
     poller.failures = 0;
     if (warning) {
@@ -368,6 +374,7 @@ async function poll() {
       return; // wait for the user to reconnect
     }
     poller.failures += 1;
+    poller.confirmed = false;
     const backoff = Math.min(state.prefs.intervalSec * 1000 * 2 ** (poller.failures - 1), MAX_BACKOFF_MS[source]);
     const delay = error.retryAfter ? error.retryAfter * 1000 : backoff;
     setBadge(t('badge.offline'), 'error');
