@@ -1,0 +1,54 @@
+{
+  "id": "io.github.deazushka.headsup-slack",
+  "name": "HeadsUp for Slack",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "bridgeVersion": "2.0",
+  "schemaVersion": 2,
+  "permissionPolicyVersion": 1,
+  "permissions": [
+    {
+      "name": "network",
+      "required": true,
+      "reason": "Receive notifications from the HeadsUp relay on your Mac (local network) or from the Slack API"
+    },
+    {
+      "name": "storage",
+      "required": true,
+      "reason": "Save your connection and settings"
+    },
+    {
+      "name": "display",
+      "required": true
+    },
+    {
+      "name": "device.events",
+      "required": false,
+      "reason": "Browse notifications with the glasses button; show them when you raise your head",
+      "scope": {
+        "types": [
+          "button",
+          "imuGesture"
+        ]
+      }
+    },
+    {
+      "name": "audio.playback",
+      "required": false,
+      "reason": "Optional silent audio that keeps the plugin running while the phone is locked"
+    }
+  ],
+  "deviceRequirements": {
+    "preferredPluginId": "com.gm.example.web-bridge",
+    "protocols": [
+      {
+        "id": "gm.scene",
+        "minVersion": "1.0"
+      },
+      {
+        "id": "gm.scene-lz4",
+        "minVersion": "1.0"
+      }
+    ]
+  }
+}

@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'none'; media-src blob:; connect-src https://slack.com http:; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>HeadsUp for Slack</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="plugin.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="appbar">
+      <h1 data-i18n="page.heading">HeadsUp for Slack</h1>
+      <span id="badge" class="badge badge-idle"></span>
+    </header>
+
+    <section id="connect-card" class="card" hidden>
+      <h2 data-i18n="connect.heading"></h2>
+      <div class="tabs" role="tablist">
+        <button id="tab-mac" type="button" role="tab" class="tab" data-i18n="connect.tabMac"></button>
+        <button id="tab-api" type="button" role="tab" class="tab" data-i18n="connect.tabApi"></button>
+      </div>
+
+      <div id="pane-mac">
+        <p class="muted" data-i18n="connect.macIntro"></p>
+        <label class="field">
+          <span data-i18n="connect.macAddress"></span>
+          <input id="mac-address" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="192.168.1.10:8787">
+        </label>
+        <label class="field">
+          <span data-i18n="connect.macKey"></span>
+          <input id="mac-key" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="a1b2c3d4">
+        </label>
+        <button id="connect-mac" type="button" class="primary" data-i18n="connect.macButton"></button>
+        <p class="muted" data-i18n="connect.macHint"></p>
+      </div>
+
+      <div id="pane-api" hidden>
+        <label class="field">
+          <span data-i18n="connect.token"></span>
+          <input id="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="xoxp-…">
+        </label>
+        <button id="connect" type="button" class="primary" data-i18n="connect.apiButton"></button>
+        <details class="help">
+          <summary data-i18n="connect.helpSummary"></summary>
+          <ol>
+            <li data-i18n="connect.help1"></li>
+            <li data-i18n="connect.help2"></li>
+            <li data-i18n="connect.help3"></li>
+            <li data-i18n="connect.help4"></li>
+          </ol>
+          <p class="muted" data-i18n="connect.helpNote"></p>
+        </details>
+      </div>
+    </section>
+
+    <section id="account-card" class="card" hidden>
+      <div class="row">
+        <div>
+          <div class="muted" data-i18n="account.connected"></div>
+          <div id="account" class="account"></div>
+        </div>
+        <button id="disconnect" type="button" class="ghost" data-i18n="account.disconnect"></button>
+      </div>
+    </section>
+
+    <section id="settings-card" class="card" hidden>
+      <h2 data-i18n="settings.heading"></h2>
+      <div id="api-filters">
+        <label class="check"><input id="pref-dm" type="checkbox"> <span data-i18n="settings.dm"></span></label>
+        <label class="check"><input id="pref-mentions" type="checkbox"> <span data-i18n="settings.mentions"></span></label>
+        <label class="check"><input id="pref-broadcast" type="checkbox"> <span data-i18n="settings.broadcast"></span></label>
+        <label class="check"><input id="pref-all" type="checkbox"> <span data-i18n="settings.all"></span></label>
+      </div>
+      <p id="mac-filters-note" class="muted" hidden data-i18n="settings.macNote"></p>
+      <div class="grid">
+        <label class="field">
+          <span data-i18n="settings.interval"></span>
+          <select id="pref-interval">
+            <option value="5" data-i18n="settings.sec" data-n="5"></option>
+            <option value="15" data-i18n="settings.sec" data-n="15"></option>
+            <option value="30" data-i18n="settings.sec" data-n="30"></option>
+            <option value="60" data-i18n="settings.min" data-n="1"></option>
+            <option value="120" data-i18n="settings.min" data-n="2"></option>
+          </select>
+        </label>
+        <label class="field">
+          <span data-i18n="settings.show"></span>
+          <select id="pref-show">
+            <option value="6" data-i18n="settings.sec" data-n="6"></option>
+            <option value="12" data-i18n="settings.sec" data-n="12"></option>
+            <option value="20" data-i18n="settings.sec" data-n="20"></option>
+            <option value="0" data-i18n="settings.untilButton"></option>
+          </select>
+        </label>
+      </div>
+      <div class="actions">
+        <button id="poll-now" type="button" data-i18n="settings.pollNow"></button>
+        <button id="test" type="button" data-i18n="settings.test"></button>
+      </div>
+      <div class="actions" id="mac-actions" hidden>
+        <button id="test-mac" type="button" data-i18n="settings.testMac"></button>
+      </div>
+      <p class="muted" data-i18n="settings.buttonHint"></p>
+      <label class="check"><input id="pref-head-wake" type="checkbox"> <span data-i18n="settings.headWake"></span></label>
+
+      <h2 class="spaced" data-i18n="settings.screenHeading"></h2>
+      <p class="muted" data-i18n="settings.screenNote"></p>
+      <label class="check"><input id="pref-keep-screen" type="checkbox"> <span data-i18n="settings.keepScreen"></span></label>
+      <label class="check"><input id="pref-keep-alive" type="checkbox"> <span data-i18n="settings.keepAlive"></span></label>
+    </section>
+
+    <section id="history-card" class="card" hidden>
+      <h2 data-i18n="history.heading"></h2>
+      <ul id="history" class="history"></ul>
+      <p id="history-empty" class="muted" data-i18n="history.empty"></p>
+    </section>
+
+    <p id="status" class="status" role="status"></p>
+  </main>
+</body>
+</html>
