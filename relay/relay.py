@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HeadsUp relay — forwards Slack notifications from macOS to MemoMind glasses.
+"""HeadsUp relay — forwards macOS notifications to MemoMind glasses.
 
 Reads Slack Desktop notifications from the macOS Notification Center database
 and serves them on the local network to the HeadsUp for Slack phone plugin.
@@ -30,24 +30,30 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 DB_PATH = Path.home() / "Library/Group Containers/group.com.apple.usernoted/db2/db"
 CONFIG_PATH = Path.home() / ".config/headsup-relay/config.json"
 LEGACY_CONFIG_PATH = Path.home() / ".config/slack-glasses-relay/config.json"  # pre-1.0 location
 SLACK_BUNDLE_IDS = ("com.tinyspeck.slackmacgap",)
+# Clients that do not ask for specific apps (HeadsUp for Slack 1.0) get Slack only.
+DEFAULT_APPS = frozenset(SLACK_BUNDLE_IDS)
+TEST_APP = "app.headsup.relay"
+APP_DIRS = (
+    Path("/Applications"), Path("/Applications/Utilities"), Path("/System/Applications"),
+    Path("/System/Applications/Utilities"), Path("/System/Library/CoreServices"),
+    Path.home() / "Applications",
+)
 RUSSIAN = os.environ.get("LANG", "").lower().startswith("ru")
 MESSAGES = {
-    "new": ("[{time}] #{id} new Slack notification (delay {lag:.1f} s)",
-            "[{time}] #{id} новое уведомление Slack (задержка {lag:.1f} с)"),
+    "new": ("[{time}] #{id} new notification from {app} (delay {lag:.1f} s)",
+            "[{time}] #{id} новое уведомление от {app} (задержка {lag:.1f} с)"),
     "no_access": ("No access to the notification database: grant Full Disk Access and restart the relay.",
                   "Нет доступа к базе уведомлений: выдайте Full Disk Access и перезапустите relay."),
     "test_title": ("Test from Mac", "Тест с Mac"),
     "test_body": ("Mac → phone → glasses connection works.", "Связь Mac → телефон → очки работает."),
     "db_ok": ("Notification database is accessible. Records: {n}.", "База уведомлений доступна. Записей всего: {n}."),
-    "slack_found": ("Slack found in the database.", "Slack найден в базе."),
-    "slack_missing": ("Slack not found in the database yet (no notifications so far?).",
-                      "Slack в базе пока не найден (не было уведомлений?)."),
+    "apps": ("Apps with notifications: {names}", "Приложения с уведомлениями: {names}"),
     "db_denied": ("No access to {path}: {error}", "Нет доступа к {path}: {error}"),
     "grant_fda": ("Grant Full Disk Access to your terminal: System Settings → Privacy & Security → Full Disk Access.",
                   "Выдайте Full Disk Access терминалу: Системные настройки → Конфиденциальность и безопасность → Полный доступ к диску."),
@@ -121,10 +127,45 @@ def connect_db() -> sqlite3.Connection:
     return sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2)
 
 
-def slack_app_ids(conn):
-    marks = ",".join("?" * len(SLACK_BUNDLE_IDS))
-    rows = conn.execute(f"SELECT app_id FROM app WHERE identifier IN ({marks})", SLACK_BUNDLE_IDS)
-    return [row[0] for row in rows]
+class AppNames:
+    """Maps bundle identifiers (stored lowercased by usernoted) to display names."""
+
+    def __init__(self, dirs=APP_DIRS):
+        self.dirs = dirs
+        self.names = {}
+        self.scanned_at = None  # never scanned yet
+        self.lock = threading.Lock()
+
+    def _scan(self):
+        names = {}
+        for base in self.dirs:
+            for bundle in list(base.glob("*.app")) + list(base.glob("*/*.app")):
+                try:
+                    with open(bundle / "Contents/Info.plist", "rb") as handle:
+                        info = plistlib.load(handle)
+                except Exception:  # unreadable or malformed Info.plist
+                    continue
+                ident = info.get("CFBundleIdentifier")
+                if isinstance(ident, str):
+                    name = info.get("CFBundleDisplayName") or info.get("CFBundleName") or bundle.stem
+                    names.setdefault(ident.lower(), str(name))
+        self.names = names
+        self.scanned_at = time.monotonic()
+
+    def name(self, identifier: str) -> str:
+        ident = (identifier or "").lower()
+        bare = ident.split(":", 1)[1] if ident.startswith("_system_center_:") else ident
+        with self.lock:
+            # Rescan at most every 5 minutes, e.g. after a new app was installed.
+            if bare not in self.names and (self.scanned_at is None or time.monotonic() - self.scanned_at > 300):
+                self._scan()
+            if bare in self.names:
+                return self.names[bare]
+        tail = bare.rsplit(".", 1)[-1] if bare else "app"
+        return tail[:1].upper() + tail[1:]
+
+
+APP_NAMES = AppNames()
 
 
 def max_rec_id(conn) -> int:
@@ -156,23 +197,33 @@ def parse_record(blob):
     }
 
 
-def fetch_new(conn, after_rec_id: int):
-    app_ids = slack_app_ids(conn)
-    if not app_ids:
-        return [], after_rec_id
-    marks = ",".join("?" * len(app_ids))
+def fetch_new(conn, after_rec_id: int, names=None):
+    """New notification records of every app, oldest first."""
+    names = names or APP_NAMES
     rows = conn.execute(
-        f"SELECT rec_id, data FROM record WHERE app_id IN ({marks}) AND rec_id > ? ORDER BY rec_id",
-        (*app_ids, after_rec_id),
+        "SELECT r.rec_id, r.data, a.identifier FROM record r JOIN app a ON a.app_id = r.app_id "
+        "WHERE r.rec_id > ? ORDER BY r.rec_id",
+        (after_rec_id,),
     ).fetchall()
     items = []
     last = after_rec_id
-    for rec_id, blob in rows:
+    for rec_id, blob, identifier in rows:
         last = max(last, int(rec_id))
         parsed = parse_record(blob)
         if parsed and (parsed["title"] or parsed["body"]):
-            items.append(parsed)
+            app = (identifier or "").lower()
+            items.append({**parsed, "app": app, "appName": names.name(app)})
     return items, last
+
+
+def list_apps(conn, names=None):
+    """Apps that currently have notifications in the database, busiest first."""
+    names = names or APP_NAMES
+    rows = conn.execute(
+        "SELECT a.identifier, COUNT(r.rec_id) FROM app a JOIN record r ON r.app_id = a.app_id "
+        "GROUP BY a.app_id ORDER BY COUNT(r.rec_id) DESC"
+    ).fetchall()
+    return [{"id": (ident or "").lower(), "name": names.name(ident), "count": int(count)} for ident, count in rows]
 
 
 # --- Shared state ---------------------------------------------------------------
@@ -196,12 +247,17 @@ class Feed:
             self.lock.notify_all()  # wake long-polling requests
             return entry
 
-    def since(self, after: int, wait: float = 0.0):
-        """Items newer than `after`; blocks up to `wait` seconds until one arrives."""
+    def since(self, after: int, wait: float = 0.0, apps=DEFAULT_APPS):
+        """Items newer than `after` from `apps` (None = all apps; test items
+        always pass); blocks up to `wait` seconds until one arrives."""
         deadline = time.monotonic() + wait
+
+        def wanted(item):
+            return apps is None or item.get("app") == TEST_APP or item.get("app") in apps
+
         with self.lock:
             while True:
-                items = [item for item in self.items if item["id"] > after]
+                items = [item for item in self.items if item["id"] > after and wanted(item)]
                 remaining = deadline - time.monotonic()
                 if items or remaining <= 0:
                     return items, self.next_id - 1
@@ -227,7 +283,7 @@ def watch_database(feed: Feed, verbose: bool):
                 entry = feed.add(item)
                 if verbose:
                     lag = time.time() - entry["time"] / 1000
-                    print(msg("new", time=time.strftime("%H:%M:%S"), id=entry["id"], lag=lag), flush=True)
+                    print(msg("new", time=time.strftime("%H:%M:%S"), id=entry["id"], app=entry["appName"], lag=lag), flush=True)
         except sqlite3.Error as error:
             conn = None
             message = str(error)
@@ -241,7 +297,7 @@ def watch_database(feed: Feed, verbose: bool):
 
 def make_handler(feed: Feed, key: str):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "HeadsUpRelay/1.0"
+        server_version = "HeadsUpRelay/1.1"
 
         def log_message(self, fmt, *args):  # keep the console quiet
             pass
@@ -273,7 +329,14 @@ def make_handler(feed: Feed, key: str):
                 client_instance = query.get("instance", [""])[0]
                 if client_instance and client_instance != feed.instance:
                     wait = 0.0
-                items, latest = feed.since(after, wait)
+                requested = query.get("apps", [""])[0].strip().lower()
+                if requested == "all":
+                    apps = None
+                elif requested:
+                    apps = frozenset(part for part in requested.split(",") if part)
+                else:
+                    apps = DEFAULT_APPS
+                items, latest = feed.since(after, wait, apps)
                 self.send_json(200, {
                     "ok": True,
                     "longPoll": True,
@@ -282,8 +345,22 @@ def make_handler(feed: Feed, key: str):
                     "source": {"status": feed.source_status, "error": feed.source_error},
                     "notifications": items,
                 })
+            elif url.path == "/api/apps":
+                try:
+                    apps = list_apps(connect_db())
+                except sqlite3.Error:
+                    apps = []
+                # Include apps that are only in the in-memory buffer.
+                known = {app["id"] for app in apps}
+                with feed.lock:
+                    extra = {item["app"]: item.get("appName", "") for item in feed.items
+                             if item.get("app") and item["app"] != TEST_APP and item["app"] not in known}
+                apps += [{"id": ident, "name": name, "count": 0} for ident, name in extra.items()]
+                self.send_json(200, {"ok": True, "apps": apps})
             elif url.path == "/api/test":
                 entry = feed.add({
+                    "app": TEST_APP,
+                    "appName": "HeadsUp",
                     "title": msg("test_title"),
                     "subtitle": "HeadsUp relay",
                     "body": msg("test_body"),
@@ -299,9 +376,9 @@ def make_handler(feed: Feed, key: str):
 def check() -> int:
     try:
         conn = connect_db()
-        ids = slack_app_ids(conn)
         print(msg("db_ok", n=max_rec_id(conn)))
-        print(msg("slack_found") if ids else msg("slack_missing"))
+        apps = list_apps(conn)
+        print(msg("apps", names=", ".join(app["name"] for app in apps[:8]) or "—"))
         return 0
     except sqlite3.Error as error:
         print(msg("db_denied", path=DB_PATH, error=error))
@@ -310,7 +387,7 @@ def check() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="HeadsUp relay: Slack notifications → MemoMind glasses")
+    parser = argparse.ArgumentParser(description="HeadsUp relay: Mac notifications → MemoMind glasses")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--check", action="store_true", help="check database access and exit")
     parser.add_argument("--quiet", action="store_true")

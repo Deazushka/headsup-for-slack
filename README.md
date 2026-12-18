@@ -22,6 +22,9 @@ The project has two parts:
 | **Phone plugin** | [`plugin/`](plugin/) | MemoMind Web plugin. Receives notifications and draws them on the glasses through the standard GM Web Bridge. |
 | **Mac relay** | [`relay/`](relay/) | Small Python script. Reads the notifications Slack Desktop shows on your Mac and serves them on your local network. |
 
+Want notifications from every Mac app, not just Slack? See
+[HeadsUp for Mac](https://github.com/Deazushka/headsup-for-mac) — it uses the same relay.
+
 If your workspace allows custom Slack apps, the plugin can also connect directly
 to the Slack API with a user token (no Mac needed).
 

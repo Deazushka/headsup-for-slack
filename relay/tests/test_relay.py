@@ -42,18 +42,47 @@ class RelayTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_fetch_new_filters_slack_and_skips_bad_records(self):
+    def test_fetch_new_reads_all_apps_and_skips_bad_records(self):
         conn = relay.connect_db()
         self.assertEqual(relay.max_rec_id(conn), 4)
-        items, last = relay.fetch_new(conn, 1)
+        names = relay.AppNames(dirs=())
+        items, last = relay.fetch_new(conn, 1, names)
         self.assertEqual(last, 4)
-        self.assertEqual([(i["title"], i["body"]) for i in items], [("Аня", "привет")])
-        self.assertEqual(items[0]["time"], int((800000000.0 + relay.MAC_EPOCH) * 1000))
+        self.assertEqual([(i["app"], i["title"], i["body"]) for i in items],
+                         [("com.apple.mail", "Mail", "x"), ("com.tinyspeck.slackmacgap", "Аня", "привет")])
+        self.assertEqual(items[0]["appName"], "Mail")
+        self.assertEqual(items[1]["time"], int((800000000.0 + relay.MAC_EPOCH) * 1000))
+
+    def test_list_apps_counts_records(self):
+        apps = relay.list_apps(relay.connect_db(), relay.AppNames(dirs=()))
+        self.assertEqual([(a["id"], a["count"]) for a in apps],
+                         [("com.tinyspeck.slackmacgap", 3), ("com.apple.mail", 1)])
+
+    def test_feed_filters_by_app_and_defaults_to_slack(self):
+        feed = relay.Feed()
+        feed.add({"app": "com.tinyspeck.slackmacgap", "title": "s"})
+        feed.add({"app": "com.apple.mail", "title": "m"})
+        feed.add({"app": relay.TEST_APP, "title": "t"})
+        titles = lambda apps: [i["title"] for i in feed.since(0, 0, apps)[0]]
+        self.assertEqual(titles(relay.DEFAULT_APPS), ["s", "t"])
+        self.assertEqual(titles(None), ["s", "m", "t"])
+        self.assertEqual(titles(frozenset({"com.apple.mail"})), ["m", "t"])
+        self.assertEqual(feed.since(0, 0, frozenset())[1], 3)  # latest is global
+
+    def test_app_names_reads_bundles_and_falls_back(self):
+        apps = Path(self.tmp.name) / "Apps"
+        contents = apps / "Telegram.app/Contents"
+        contents.mkdir(parents=True)
+        (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "ru.keepcoder.Telegram", "CFBundleName": "Telegram Desktop"}))
+        names = relay.AppNames(dirs=(apps,))
+        self.assertEqual(names.name("ru.keepcoder.telegram"), "Telegram Desktop")
+        self.assertEqual(names.name("_system_center_:com.apple.wifip2pd"), "Wifip2pd")
 
     def test_http_api_requires_key_and_returns_feed(self):
         feed = relay.Feed()
         feed.set_status("ok")
-        feed.add({"title": "T", "subtitle": "", "body": "B", "time": 1})
+        feed.add({"app": "com.tinyspeck.slackmacgap", "title": "T", "subtitle": "", "body": "B", "time": 1})
+        feed.add({"app": "com.apple.mail", "title": "M", "subtitle": "", "body": "Mail body", "time": 2})
         server = ThreadingHTTPServer(("127.0.0.1", 0), relay.make_handler(feed, "secret"))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{server.server_address[1]}"
@@ -64,17 +93,23 @@ class RelayTests(unittest.TestCase):
             with urllib.request.urlopen(f"{base}/api/notifications?key=secret&after=0") as resp:
                 self.assertEqual(resp.headers["Access-Control-Allow-Origin"], "*")
                 data = json.loads(resp.read())
-            self.assertEqual(data["latest"], 1)
-            self.assertEqual([n["body"] for n in data["notifications"]], ["B"])
+            self.assertEqual(data["latest"], 2)
+            self.assertEqual([n["body"] for n in data["notifications"]], ["B"])  # Slack-only default
+            with urllib.request.urlopen(f"{base}/api/notifications?key=secret&after=0&apps=all") as resp:
+                self.assertEqual([n["body"] for n in json.loads(resp.read())["notifications"]], ["B", "Mail body"])
+            with urllib.request.urlopen(f"{base}/api/notifications?key=secret&after=0&apps=com.apple.mail") as resp:
+                self.assertEqual([n["body"] for n in json.loads(resp.read())["notifications"]], ["Mail body"])
             urllib.request.urlopen(f"{base}/api/test?key=secret").read()
-            with urllib.request.urlopen(f"{base}/api/notifications?key=secret&after=1") as resp:
+            with urllib.request.urlopen(f"{base}/api/notifications?key=secret&after=2") as resp:
                 self.assertEqual(len(json.loads(resp.read())["notifications"]), 1)
+            with urllib.request.urlopen(f"{base}/api/apps?key=secret") as resp:
+                self.assertIn("com.tinyspeck.slackmacgap", [a["id"] for a in json.loads(resp.read())["apps"]])
         finally:
             server.shutdown()
 
     def test_long_poll_returns_as_soon_as_an_item_arrives(self):
         feed = relay.Feed()
-        threading.Timer(0.3, lambda: feed.add({"title": "T", "subtitle": "", "body": "B", "time": 1})).start()
+        threading.Timer(0.3, lambda: feed.add({"app": "com.tinyspeck.slackmacgap", "title": "T", "body": "B", "time": 1})).start()
         started = time.monotonic()
         items, latest = feed.since(0, wait=5)
         elapsed = time.monotonic() - started
